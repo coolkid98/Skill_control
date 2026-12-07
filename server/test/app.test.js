@@ -35,14 +35,54 @@ afterEach(() => {
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
-function createUser(username, role, password = 'UserPass123') {
+function createUser(username, role, password = 'UserPass123', grantExisting = true) {
   const now = Date.now();
   const result = getDb().prepare(`
     INSERT INTO users(username, password_hash, display_name, role, status, must_change_password, created_at, updated_at)
     VALUES (?, ?, ?, ?, 'ACTIVE', 0, ?, ?)
   `).run(username, bcrypt.hashSync(password, 4), `${username}姓名`, role, now, now);
-  return Number(result.lastInsertRowid);
+  const id = Number(result.lastInsertRowid);
+  // Workflow fixtures explicitly grant existing Skills; production accounts default to none.
+  if (grantExisting) getDb().prepare('INSERT INTO skill_access(user_id, skill_id) SELECT ?, id FROM skills').run(id);
+  return id;
 }
+
+test('Skill 授权隔离列表、统计、操作和导出，撤权立即生效且保留草稿', async () => {
+  const id = createUser('limited', 'EDITOR', 'UserPass123', false);
+  const editor = await login('limited');
+  const admin = await login('admin', 'AdminPass123');
+  const skills = getDb().prepare('SELECT * FROM skills ORDER BY slug').all();
+  const skill = skills[0];
+  assert.deepEqual((await editor.get('/api/skills')).body.skills, []);
+  assert.equal((await editor.get('/api/dashboard')).body.stats.skills, 0);
+  assert.equal((await editor.get(`/api/skills/${skill.slug}`)).status, 404);
+  assert.equal((await editor.put(`/api/admin/users/${id}/skill-access`).send({ skillIds: [skill.id] })).status, 403);
+  assert.equal((await admin.put(`/api/admin/users/${id}/skill-access`).send({ skillIds: ['missing'] })).status, 400);
+  assert.equal((await admin.put(`/api/admin/users/${id}/skill-access`).send({ skillIds: [skill.id] })).status, 200);
+  assert.equal((await editor.get('/api/skills')).body.skills.length, 1);
+  assert.equal((await editor.get('/api/dashboard')).body.stats.skills, 1);
+  assert.equal((await editor.get('/api/versions')).body.versions.length, 1);
+  const hidden = skills[1].current_published_version_id;
+  for (const suffix of ['', '/diff', '/export.zip']) assert.equal((await editor.get(`/api/versions/${hidden}${suffix}`)).status, 404);
+  assert.equal((await editor.post(`/api/skills/${skills[1].slug}/drafts`).send({})).status, 404);
+  const groups = (await editor.get('/api/releases')).body.groups;
+  assert.ok(groups.every(group => group.versions.every(version => version.skillId === skill.id)));
+  const zipResponse = await editor.get('/api/exports/current.zip').buffer(true).parse((res, callback) => {
+    const chunks = []; res.on('data', chunk => chunks.push(chunk)); res.on('end', () => callback(null, Buffer.concat(chunks)));
+  });
+  const manifest = JSON.parse(new AdmZip(zipResponse.body).readAsText('manifest.json'));
+  assert.deepEqual(manifest.skills.map(item => item.slug), [skill.slug]);
+  const draft = (await editor.post(`/api/skills/${skill.slug}/drafts`).send({})).body.draftId;
+  assert.ok(draft);
+  await admin.put(`/api/admin/users/${id}/skill-access`).send({ skillIds: [] }).expect(200);
+  assert.equal((await editor.get(`/api/drafts/${draft}`)).status, 404);
+  assert.ok(getDb().prepare('SELECT id FROM skill_versions WHERE id = ?').get(draft));
+  assert.equal((await admin.get('/api/skills')).body.skills.length, 3);
+  const created = await editor.post('/api/skills').send({ slug: 'own-new-skill' });
+  assert.equal(created.status, 201);
+  assert.equal((await editor.get('/api/skills/own-new-skill')).status, 200);
+  assert.equal(getDb().prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'UPDATE_SKILL_ACCESS'").get().n, 2);
+});
 
 async function login(username, password = 'UserPass123') {
   const agent = request.agent(app);
@@ -303,6 +343,7 @@ describe('版本审批工作流', () => {
   });
 
   test('Skill 管理和工作台只返回最近三个投产窗口', async () => {
+    getDb().prepare("UPDATE skill_versions SET release_time = '2026-08-28'").run();
     createUser('window-editor', 'EDITOR');
     createUser('window-reviewer', 'REVIEWER');
     const editor = await login('window-editor');

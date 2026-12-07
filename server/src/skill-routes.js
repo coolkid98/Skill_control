@@ -1,4 +1,5 @@
 import express from 'express';
+import { assertSkillAccess, visibilitySql } from './skill-access.js';
 import archiver from 'archiver';
 import { diffLines } from 'diff';
 import { nanoid } from 'nanoid';
@@ -89,12 +90,14 @@ function getVersion(id) {
 
 function assertDraftOwner(row, user) {
   if (!row) throw httpError(404, '草稿不存在');
+  assertSkillAccess(user, row.skill_id);
   if (row.status !== VERSION_STATUSES.DRAFT) throw httpError(409, '该版本已提交，不能继续编辑');
   if (row.created_by !== user.id) throw httpError(403, '只能编辑自己的草稿');
 }
 
 function assertVersionVisible(row, user) {
   if (!row) throw httpError(404, '版本不存在');
+  assertSkillAccess(user, row.skill_id);
   if (row.status === VERSION_STATUSES.DRAFT && row.created_by !== user.id && user.role !== ROLES.ADMIN) {
     throw httpError(403, '无权查看他人的草稿');
   }
@@ -103,13 +106,13 @@ function assertVersionVisible(row, user) {
 skillRouter.get('/dashboard', requireAuth, (req, res) => {
   const db = getDb();
   const stats = {
-    skills: db.prepare('SELECT COUNT(*) AS count FROM skills WHERE current_published_version_id IS NOT NULL').get().count,
-    pending: db.prepare("SELECT COUNT(*) AS count FROM skill_versions WHERE status = 'SUBMITTED'").get().count,
-    myDrafts: db.prepare("SELECT COUNT(*) AS count FROM skill_versions WHERE status = 'DRAFT' AND created_by = ?").get(req.user.id).count,
-    approvedVersions: db.prepare("SELECT COUNT(*) AS count FROM skill_versions WHERE status = 'APPROVED'").get().count,
+    skills: db.prepare(`SELECT COUNT(*) AS count FROM skills s WHERE current_published_version_id IS NOT NULL AND ${visibilitySql(req.user)}`).get().count,
+    pending: db.prepare(`SELECT COUNT(*) AS count FROM skill_versions v WHERE status = 'SUBMITTED' AND ${visibilitySql(req.user, 'v.skill_id')}`).get().count,
+    myDrafts: db.prepare(`SELECT COUNT(*) AS count FROM skill_versions v WHERE status = 'DRAFT' AND created_by = ? AND ${visibilitySql(req.user, 'v.skill_id')}`).get(req.user.id).count,
+    approvedVersions: db.prepare(`SELECT COUNT(*) AS count FROM skill_versions v WHERE status = 'APPROVED' AND ${visibilitySql(req.user, 'v.skill_id')}`).get().count,
   };
   const recentRows = db.prepare(`${VERSION_SELECT}
-    WHERE v.status != 'DRAFT' OR v.created_by = ?
+    WHERE (v.status != 'DRAFT' OR v.created_by = ?) AND ${visibilitySql(req.user)}
     ORDER BY COALESCE(v.reviewed_at, v.submitted_at, v.created_at) DESC
   `).all(req.user.id);
   const allRecent = recentRows.map((row) => mapVersion(row));
@@ -142,11 +145,11 @@ skillRouter.get('/skills', requireAuth, (req, res) => {
            (SELECT id FROM skill_versions d WHERE d.skill_id = s.id AND d.status = 'DRAFT' AND d.created_by = ? ORDER BY d.created_at DESC LIMIT 1) AS my_draft_id,
            (SELECT content FROM version_files f WHERE f.version_id = s.current_published_version_id AND f.path = 'SKILL.md') AS skill_content
     FROM skills s LEFT JOIN skill_versions pub ON pub.id = s.current_published_version_id
-    WHERE (? = '' OR s.slug LIKE '%' || ? || '%')
+    WHERE (? = '' OR s.slug LIKE '%' || ? || '%') AND ${visibilitySql(req.user)}
     ORDER BY s.slug
   `).all(req.user.id, search, search);
   const recentRows = db.prepare(`${VERSION_SELECT}
-    WHERE v.status = 'APPROVED' AND v.release_time IS NOT NULL
+    WHERE v.status = 'APPROVED' AND v.release_time IS NOT NULL AND ${visibilitySql(req.user)}
     ORDER BY v.release_time DESC, v.version_no DESC, v.reviewed_at DESC
   `).all();
   const recentBySkill = new Map();
@@ -182,6 +185,7 @@ skillRouter.post('/skills', ...requireRole(ROLES.EDITOR), (req, res) => {
   const template = `---\nname: ${slug}\ndescription: 请填写该 Skill 的用途和触发场景\n---\n\n# ${slug}\n\n请在此编写 Skill 说明。\n`;
   db.transaction(() => {
     db.prepare('INSERT INTO skills(id, slug, created_by, created_at) VALUES (?, ?, ?, ?)').run(skillId, slug, req.user.id, now);
+    db.prepare('INSERT INTO skill_access(user_id, skill_id) VALUES (?, ?)').run(req.user.id, skillId);
     db.prepare(`
       INSERT INTO skill_versions(id, skill_id, status, change_type, revision, created_by, created_at)
       VALUES (?, ?, 'DRAFT', 'CREATE', 0, ?, ?)
@@ -200,6 +204,7 @@ skillRouter.get('/skills/:slug', requireAuth, (req, res) => {
     WHERE s.slug = ? COLLATE NOCASE
   `).get(req.params.slug);
   if (!skill) return res.status(404).json({ error: 'Skill 不存在' });
+  assertSkillAccess(req.user, skill.id);
   const versions = getDb().prepare(`${VERSION_SELECT}
     WHERE v.skill_id = ? AND (v.status != 'DRAFT' OR v.created_by = ?)
     ORDER BY COALESCE(v.version_no, 999999) DESC, v.created_at DESC
@@ -224,6 +229,7 @@ skillRouter.post('/skills/:slug/drafts', ...requireRole(ROLES.EDITOR), (req, res
   const db = getDb();
   const skill = db.prepare('SELECT * FROM skills WHERE slug = ? COLLATE NOCASE').get(req.params.slug);
   if (!skill) return res.status(404).json({ error: 'Skill 不存在' });
+  assertSkillAccess(req.user, skill.id);
   const existing = db.prepare("SELECT id FROM skill_versions WHERE skill_id = ? AND status = 'DRAFT' AND created_by = ? ORDER BY created_at DESC LIMIT 1").get(skill.id, req.user.id);
   if (existing) return res.status(409).json({ error: '你已经有一个未提交草稿', draftId: existing.id });
   let sourceVersionId = req.body?.sourceVersionId || skill.current_published_version_id;
@@ -333,7 +339,7 @@ skillRouter.post('/drafts/:id/submit', ...requireRole(ROLES.EDITOR), (req, res, 
 skillRouter.get('/versions', requireAuth, (req, res) => {
   const status = String(req.query.status || '');
   const valid = Object.values(VERSION_STATUSES).includes(status);
-  let sql = `${VERSION_SELECT} WHERE (v.status != 'DRAFT' OR v.created_by = ?)`;
+  let sql = `${VERSION_SELECT} WHERE (v.status != 'DRAFT' OR v.created_by = ?) AND ${visibilitySql(req.user)}`;
   const params = [req.user.id];
   if (valid) { sql += ' AND v.status = ?'; params.push(status); }
   sql += ' ORDER BY COALESCE(v.submitted_at, v.created_at) DESC LIMIT 200';
@@ -349,7 +355,7 @@ skillRouter.get('/release-time-change-requests/mine', ...requireRole(ROLES.EDITO
     JOIN skill_versions v ON v.id = c.version_id
     JOIN skills s ON s.id = v.skill_id
     JOIN users requester ON requester.id = c.requested_by
-    WHERE c.requested_by = ?
+    WHERE c.requested_by = ? AND ${visibilitySql(req.user)}
     ORDER BY c.created_at DESC LIMIT 200
   `).all(req.user.id).map(mapReleaseTimeChangeRequest);
   res.json({ requests });
@@ -363,6 +369,7 @@ skillRouter.post('/versions/:id/release-time-change-requests', ...requireRole(RO
     const db = getDb();
     const version = getVersion(req.params.id);
     if (!version) return res.status(404).json({ error: '版本不存在' });
+    assertSkillAccess(req.user, version.skill_id);
     if (version.status !== VERSION_STATUSES.APPROVED) return res.status(409).json({ error: '只能申请调整已批准版本的投产日期' });
     if (!version.release_time) return res.status(409).json({ error: '该版本尚未设置投产日期' });
     if (version.release_time === requestedReleaseTime) return res.status(400).json({ error: '新投产日期不能与当前日期相同' });
@@ -404,7 +411,7 @@ skillRouter.get('/releases', requireAuth, (req, res, next) => {
     const requestedReleaseTime = req.query.releaseTime
       ? validateReleaseTime(req.query.releaseTime, { fridayOnly: false })
       : null;
-    let sql = `${VERSION_SELECT} WHERE v.status = 'APPROVED' AND v.release_time IS NOT NULL`;
+    let sql = `${VERSION_SELECT} WHERE v.status = 'APPROVED' AND v.release_time IS NOT NULL AND ${visibilitySql(req.user)}`;
     const params = [];
     if (requestedReleaseTime) {
       sql += ' AND v.release_time = ?';
@@ -460,6 +467,7 @@ skillRouter.post('/versions/:id/review', ...requireRole(ROLES.REVIEWER), (req, r
     const outcome = db.transaction(() => {
       const row = getVersion(req.params.id);
       if (!row) return { notFound: true };
+      assertSkillAccess(req.user, row.skill_id);
       if (row.status !== VERSION_STATUSES.SUBMITTED) return { conflict: true };
       if (row.created_by === req.user.id) return { self: true };
       const now = Date.now();
@@ -496,7 +504,7 @@ skillRouter.post('/versions/:id/review', ...requireRole(ROLES.REVIEWER), (req, r
 
 skillRouter.get('/exports/current.zip', requireAuth, (req, res, next) => {
   try {
-    const rows = getDb().prepare(`${VERSION_SELECT} JOIN skills current_skill ON current_skill.current_published_version_id = v.id WHERE v.status = 'APPROVED' ORDER BY s.slug`).all();
+    const rows = getDb().prepare(`${VERSION_SELECT} JOIN skills current_skill ON current_skill.current_published_version_id = v.id WHERE v.status = 'APPROVED' AND ${visibilitySql(req.user)} ORDER BY s.slug`).all();
     const manifest = {
       exportedAt: new Date().toISOString(),
       format: 'skill-control-export-v1',
@@ -515,7 +523,7 @@ skillRouter.get('/exports/releases/:releaseTime.zip', requireAuth, (req, res, ne
   try {
     const releaseTime = validateReleaseTime(req.params.releaseTime, { fridayOnly: false });
     const rows = getDb().prepare(`${VERSION_SELECT}
-      WHERE v.status = 'APPROVED' AND v.release_time = ?
+      WHERE v.status = 'APPROVED' AND v.release_time = ? AND ${visibilitySql(req.user)}
         AND NOT EXISTS (
           SELECT 1 FROM skill_versions newer
           WHERE newer.skill_id = v.skill_id
@@ -545,6 +553,7 @@ skillRouter.get('/versions/:id/export.zip', requireAuth, (req, res, next) => {
   try {
     const row = getVersion(req.params.id);
     if (!row || row.status !== VERSION_STATUSES.APPROVED) return res.status(404).json({ error: '只能导出已批准版本' });
+    assertSkillAccess(req.user, row.skill_id);
     const files = filesForVersion(row.id);
     const manifest = {
       exportedAt: new Date().toISOString(),

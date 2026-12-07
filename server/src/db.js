@@ -167,6 +167,16 @@ export function initDb(options = {}) {
 function applyMigrations() {
   const migrations = [
     {
+      version: 7,
+      run() {
+        db.exec(`CREATE TABLE IF NOT EXISTS skill_access (
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+          PRIMARY KEY (user_id, skill_id)
+        )`);
+      },
+    },
+    {
       version: 2,
       run() {
         db.prepare(`

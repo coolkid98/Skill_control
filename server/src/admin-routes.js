@@ -9,6 +9,35 @@ import { validateReleaseTime } from './validation.js';
 export const adminRouter = express.Router();
 adminRouter.use(...requireRole(ROLES.ADMIN));
 
+adminRouter.get('/users/:id/skill-access', (req, res) => {
+  const db = getDb();
+  const user = db.prepare('SELECT id, role FROM users WHERE id = ?').get(req.params.id);
+  if (!user) return res.status(404).json({ error: '用户不存在' });
+  const skills = db.prepare('SELECT id, slug FROM skills ORDER BY slug').all();
+  const skillIds = db.prepare('SELECT skill_id FROM skill_access WHERE user_id = ?').all(user.id).map(row => row.skill_id);
+  res.json({ skills, skillIds, allVisible: user.role === ROLES.ADMIN });
+});
+
+adminRouter.put('/users/:id/skill-access', (req, res) => {
+  const db = getDb();
+  const user = db.prepare('SELECT id, role FROM users WHERE id = ?').get(req.params.id);
+  if (!user) return res.status(404).json({ error: '用户不存在' });
+  if (user.role === ROLES.ADMIN) return res.status(400).json({ error: '管理员始终全部可见' });
+  const ids = req.body?.skillIds;
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) return res.status(400).json({ error: '请选择有效的 Skill' });
+  const selected = [...new Set(ids)];
+  const valid = new Set(db.prepare('SELECT id FROM skills').all().map(row => row.id));
+  if (selected.some(id => !valid.has(id))) return res.status(400).json({ error: 'Skill 不存在，请刷新后重试' });
+  db.transaction(() => {
+    const previous = db.prepare('SELECT skill_id FROM skill_access WHERE user_id = ?').all(user.id).map(row => row.skill_id);
+    db.prepare('DELETE FROM skill_access WHERE user_id = ?').run(user.id);
+    const insert = db.prepare('INSERT INTO skill_access(user_id, skill_id) VALUES (?, ?)');
+    for (const id of selected) insert.run(user.id, id);
+    auditLog({ actorId: req.user.id, action: 'UPDATE_SKILL_ACCESS', targetType: 'USER', targetId: String(user.id), metadata: { previous, skillIds: selected }, ip: getClientIp(req) });
+  })();
+  res.json({ skillIds: selected });
+});
+
 adminRouter.get('/users', (req, res) => {
   const users = getDb().prepare('SELECT * FROM users ORDER BY created_at DESC').all().map(publicUser);
   res.json({ users });

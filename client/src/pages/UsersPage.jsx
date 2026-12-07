@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import SkillAccessDialog from '../SkillAccessDialog.jsx';
 import { api, formatTime, roleLabel } from '../api.js';
 import { LoadingPage, PageHeader, useAsyncData } from '../components.jsx';
 import { useAuth } from '../auth.jsx';
@@ -13,6 +14,7 @@ export default function UsersPage() {
     return { users: usersData.users, requests: requestsData.requests };
   }, []);
   const [showCreate, setShowCreate] = useState(false);
+  const [accessUser, setAccessUser] = useState(null);
   const [form, setForm] = useState({ username: '', displayName: '', role: 'EDITOR', temporaryPassword: '' });
   const [actionError, setActionError] = useState('');
   if (loading) return <LoadingPage />;
@@ -49,6 +51,8 @@ export default function UsersPage() {
   }
 
   return <div className="page">
+    {accessUser && <SkillAccessDialog user={accessUser} onClose={() => setAccessUser(null)} />}
+    <section className="panel" style={{ padding: 24 }}><h2>Skill 可见范围</h2><p>管理员全部可见；其他账号默认无权限，请按需分配。</p>{users.map(user => <div key={user.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0' }}><span>{user.displayName}（{user.username}）</span>{user.role === 'ADMIN' ? <span>全部可见</span> : <button className="button small" onClick={() => setAccessUser(user)}>配置可见范围</button>}</div>)}</section>
     <PageHeader eyebrow="ACCESS CONTROL" title="用户管理" description="账号采用单一角色隔离。停用账号后，其现有会话立即失效。" actions={<button className="button primary" onClick={() => setShowCreate(true)}>＋ 创建账号</button>} />
     {(error || actionError) && <div className="form-error">{error || actionError}</div>}
     {requests.length > 0 && <section className="panel table-panel reset-request-panel"><div className="panel-heading"><div><h2>密码重置申请</h2><p>{requests.length} 个申请等待处理；设置临时密码后申请自动完成。</p></div></div><table><thead><tr><th>申请用户</th><th>用户名</th><th>角色</th><th>申请时间</th><th>操作</th></tr></thead><tbody>{requests.map((request) => <tr key={request.id}><td><strong>{request.displayName}</strong></td><td>{request.username}</td><td>{roleLabel[request.role]}</td><td>{formatTime(request.requestedAt)}</td><td><button className="button small primary" onClick={() => reset({ id: request.userId, displayName: request.displayName })}>设置临时密码</button></td></tr>)}</tbody></table></section>}

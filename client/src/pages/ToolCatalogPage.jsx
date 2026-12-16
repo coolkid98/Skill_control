@@ -7,6 +7,15 @@ import { useAuth } from '../auth.jsx';
 
 const MAX_FILE_SIZE = 1024 * 1024;
 
+function downloadMarkdown({ filename, content }) {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 export default function ToolCatalogPage() {
   const { user } = useAuth();
   const inputRef = useRef(null);
@@ -43,7 +52,10 @@ export default function ToolCatalogPage() {
 
   return <div className="page tool-catalog-page">
     <input ref={inputRef} className="tool-file-input" type="file" accept=".md,text/markdown" onChange={upload} />
-    <PageHeader eyebrow="TOOL CATALOG" title="Tool 清单" description="查看平台当前使用的 Tool 说明文档。" actions={canUpload && <button className="button primary" disabled={busy} onClick={() => inputRef.current?.click()}>{busy ? '正在上传…' : data?.document ? '↑ 替换 MD 文件' : '↑ 上传 MD 文件'}</button>} />
+    <PageHeader eyebrow="TOOL CATALOG" title="Tool 清单" description="查看平台当前使用的 Tool 说明文档。" actions={<>
+      {data?.document && <button className="button secondary" disabled={busy} onClick={() => downloadMarkdown(data.document)}>⇩ 下载 MD 文件</button>}
+      {canUpload && <button className="button primary" disabled={busy} onClick={() => inputRef.current?.click()}>{busy ? '正在上传…' : data?.document ? '↑ 替换 MD 文件' : '↑ 上传 MD 文件'}</button>}
+    </>} />
     {(error || actionError) && <div className="form-error">{error || actionError}</div>}
     {message && <div className="form-success">{message}</div>}
     {data?.document ? <section className="panel tool-catalog-panel">
